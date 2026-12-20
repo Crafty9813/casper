@@ -44,8 +44,8 @@ float kneeOffsetB = 20;
 float hipOffsetS = 40;
 float kneeOffsetS = 45;
 
-float currHipOffset;
-float currKneeOffset;
+float currHipOffset = 50;
+float currKneeOffset = 10;
 
 // Unit: mm
 const float l1 = 143.0; // Femur length
@@ -81,45 +81,60 @@ float filteredCrouch = 1000;
 
 float crouchAmount = 0.0f; // 0 = normal height, 1 = fully crouched
 
-const float crouchDepth = 60.0f;    // How far the body drops at full stick (mm)
+const float crouchDepth = 50.0f;    // How far the legs fold at full stick (mm)
+const float crouchMinLift = 20.0f;  // Minimum foot lift while walking crouched (mm)
 const float crouchMinPulse = 1030.0f; // Just above 1000 so stick jitter doesn't cause crouching
 const float crouchMaxPulse = 2000.0f;
 const float crouchSpeed = 2.0f;     // Max change per second (2 = full crouch in 0.5 s)
 
 // Foot position that puts every servo at 90 degrees (normal standing pose)
 // Only valid with hipOffsetF = 50 and kneeOffsetF = 10
-const float standX = -21.2f;
-const float standZ = -175.0f;
+const float standX = -20.66f;
+const float standZ = -174.54f;
 const float standHipOffset = 50.0f;
 const float standKneeOffset = 10.0f;
+
+// Gait easing: starting, stopping and changing direction blend over about 3x this time
+const float gaitEaseTime = 0.1f; // Seconds
+
+// Current (eased) gait shape. Leg order: FL, FR, BL, BR
+float strideNow[4] = {0, 0, 0, 0};  // + = forward, - = backward
+float latAmpNow[4] = {0, 0, 0, 0};  // Sideways swing (mm)
+float latPoseNow[4] = {0, 0, 0, 0}; // Fixed sideways offset for pose mode (mm)
+float liftNow = 0.0f;
+float baseXNow = standX;
+float baseZNow = standZ;
+
+const int servoDeadband = 4; // Microseconds, about 0.4 degrees
 
 float filteredThrottle = 1500;
 float filteredTurn = 1500;
 float filteredStrafe = 1500;
 float filteredMode = 1000;
 
-float PHASE_FL;
-float PHASE_FR;
-float PHASE_BR;
-float PHASE_BL;
+float PHASE_FL = 0.0;
+float PHASE_FR = PI;
+float PHASE_BR = 0.0;
+float PHASE_BL = PI;
 
 const float swingPhase = PI;
 
-int lastAbFL = 90;
-int lastHipFL = 90;
-int lastKneeFL = 90;
+// Last pulse sent to each servo in microseconds (0 = nothing sent yet)
+int lastAbFL = 0;
+int lastHipFL = 0;
+int lastKneeFL = 0;
 
-int lastAbFR = 90;
-int lastHipFR = 90;
-int lastKneeFR = 90;
+int lastAbFR = 0;
+int lastHipFR = 0;
+int lastKneeFR = 0;
 
-int lastAbBL = 90;
-int lastHipBL = 90;
-int lastKneeBL = 90;
+int lastAbBL = 0;
+int lastHipBL = 0;
+int lastKneeBL = 0;
 
-int lastAbBR = 90;
-int lastHipBR = 90;
-int lastKneeBR = 90;
+int lastAbBR = 0;
+int lastHipBR = 0;
+int lastKneeBR = 0;
 
 void setup() {
   lcd.begin(16, 2);
@@ -222,6 +237,16 @@ void loop() {
 
   //bool obsMode = millis() < obsModeUntil;
 
+  // Gait shape to ease towards. Defaults = standing still
+  float strideTarget[4] = {0, 0, 0, 0};
+  float latAmpTarget[4] = {0, 0, 0, 0};
+  float latPoseTarget[4] = {0, 0, 0, 0};
+  float liftTarget = 0.0f;
+  float baseXTarget = standX;
+  float baseZTarget = standZ;
+  float hipTarget = standHipOffset;
+  float kneeTarget = standKneeOffset;
+
   if (forward || backward || turnLeft || turnRight || strafeLeft || strafeRight) {
     // Speed logic for forward and backward
     if (forward || backward) {
@@ -303,10 +328,10 @@ void loop() {
       float strafeDir = strafeLeft ? -1.0f : 1.0f;
       ellipseHeight = 35;
 
-      latFL = strafeDir * 25.0 * sin(timeStep + PHASE_FL);
-      latFR = strafeDir * 25.0 * sin(timeStep + PHASE_FR);
-      latBL = strafeDir * 25.0 * sin(timeStep + PHASE_BL);
-      latBR = strafeDir * 25.0 * sin(timeStep + PHASE_BR);
+      latFL = strafeDir * 25.0;
+      latFR = strafeDir * 25.0;
+      latBL = strafeDir * 25.0;
+      latBR = strafeDir * 25.0;
     }
 
     if (moveDir == 0 && (turnLeft || turnRight)) {
@@ -315,10 +340,10 @@ void loop() {
       stepSpeed = 2;
       //ellipseHeight = 20;
 
-      latFL = -turnDir * amp * sin(timeStep + PHASE_FL);
-      latBL = turnDir * amp * sin(timeStep + PHASE_BL);
-      latFR = -turnDir * amp * sin(timeStep + PHASE_FR);
-      latBR = turnDir * amp * sin(timeStep + PHASE_BR);
+      latFL = -turnDir * amp;
+      latBL = turnDir * amp;
+      latFR = -turnDir * amp;
+      latBR = turnDir * amp;
     }
 
     /*
@@ -364,38 +389,72 @@ void loop() {
     }*/
 
     if (forward || backward || turnLeft || turnRight || (!strafeLeft && !strafeRight)) {
-      currHipOffset = backward ? hipOffsetB : hipOffsetF;
-      currKneeOffset = backward ? kneeOffsetB : kneeOffsetF;
+      hipTarget = backward ? hipOffsetB : hipOffsetF;
+      kneeTarget = backward ? kneeOffsetB : kneeOffsetF;
     } else {
-      currHipOffset = hipOffsetS;
-      currKneeOffset = kneeOffsetS;
+      hipTarget = hipOffsetS;
+      kneeTarget = kneeOffsetS;
     }
 
-    moveLeg(abFL, hipFL, kneeFL, timeStep + PHASE_FL, dirFL, strideFL, latFL, currHipOffset, currKneeOffset);
-    moveLeg(abFR, hipFR, kneeFR, timeStep + PHASE_FR, dirFR, strideFR, latFR, currHipOffset, currKneeOffset);
-    moveLeg(abBL, hipBL, kneeBL, timeStep + PHASE_BL, dirBL, strideBL, latBL, currHipOffset, currKneeOffset);
-    moveLeg(abBR, hipBR, kneeBR, timeStep + PHASE_BR, dirBR, strideBR, latBR, currHipOffset, currKneeOffset);
+    // Legs are already partly folded when crouched, so lift less to stay in range
+    ellipseHeight = max(crouchMinLift, ellipseHeight - crouchDepth * crouchAmount);
 
+    liftTarget = ellipseHeight;
+    baseXTarget = startX;
+    baseZTarget = startZ;
+
+    strideTarget[0] = dirFL * strideFL;
+    strideTarget[1] = dirFR * strideFR;
+    strideTarget[2] = dirBL * strideBL;
+    strideTarget[3] = dirBR * strideBR;
+
+    // Turning in pose mode holds a fixed twist, everything else swings with the gait
+    float* lat = (poseMode && (turnLeft || turnRight)) ? latPoseTarget : latAmpTarget;
+    lat[0] = latFL;
+    lat[1] = latFR;
+    lat[2] = latBL;
+    lat[3] = latBR;
   }
-  else {
-    // Stand still: 90 degrees on every servo, lowered by the crouch amount
-    float z = standZ + crouchDepth * crouchAmount;
+  else if (!poseMode && liftNow > 1.0f) {
+    // Keep stepping while the gait fades out
+    timeStep += stepSpeed * TWO_PI * dt;
 
-    writeLeg(abFL, hipFL, kneeFL, standX, 0, z, standHipOffset, standKneeOffset, 1);
-    writeLeg(abFR, hipFR, kneeFR, standX, 0, z, standHipOffset, standKneeOffset, 1);
-    writeLeg(abBL, hipBL, kneeBL, standX, 0, z, standHipOffset, standKneeOffset, 1);
-    writeLeg(abBR, hipBR, kneeBR, standX, 0, z, standHipOffset, standKneeOffset, 1);
+    if (timeStep >= TWO_PI) timeStep -= TWO_PI;
+  }
+
+  // Ease the gait shape towards its target
+  float ease = 1.0f - exp(-dt / gaitEaseTime);
+
+  for (int i = 0; i < 4; i++) {
+    strideNow[i] += (strideTarget[i] - strideNow[i]) * ease;
+    latAmpNow[i] += (latAmpTarget[i] - latAmpNow[i]) * ease;
+    latPoseNow[i] += (latPoseTarget[i] - latPoseNow[i]) * ease;
+  }
+
+  liftNow += (liftTarget - liftNow) * ease;
+  baseXNow += (baseXTarget - baseXNow) * ease;
+  baseZNow += (baseZTarget - baseZNow) * ease;
+  currHipOffset += (hipTarget - currHipOffset) * ease;
+  currKneeOffset += (kneeTarget - currKneeOffset) * ease;
+
+  moveLeg(abFL, hipFL, kneeFL, timeStep + PHASE_FL, 0);
+  moveLeg(abFR, hipFR, kneeFR, timeStep + PHASE_FR, 1);
+  moveLeg(abBL, hipBL, kneeBL, timeStep + PHASE_BL, 2);
+  moveLeg(abBR, hipBR, kneeBR, timeStep + PHASE_BR, 3);
+}
+
+// Same angle scale as Servo.write(), but with fractions of a degree
+void writeServoSmooth(Servo& s, float angle, int& lastPulse) {
+  angle = constrain(angle, 0.0f, 180.0f);
+  int pulse = 544.0f + angle * (2400.0f - 544.0f) / 180.0f + 0.5f;
+
+  if (abs(pulse - lastPulse) >= servoDeadband) {
+    s.writeMicroseconds(pulse);
+    lastPulse = pulse;
   }
 }
 
-void writeServoDeadband(Servo& s, int target, int& lastTarget, int deadband = 2) {
-  if (abs(target - lastTarget) >= deadband) {
-    s.write(target);
-    lastTarget = target;
-  }
-}
-
-void moveLeg(Servo& abd, Servo& hip, Servo& knee, float phase, int direction, float strideScale, float lateral, float hipOffset, float kneeOffset) {
+void moveLeg(Servo& abd, Servo& hip, Servo& knee, float phase, int leg) {
   float phaseNorm = fmod(phase, 2 * PI);
 
   float x, z;
@@ -403,28 +462,30 @@ void moveLeg(Servo& abd, Servo& hip, Servo& knee, float phase, int direction, fl
   if (phaseNorm < swingPhase) {
     float t = phaseNorm / swingPhase;
 
-    x = startX - direction * ellipseWidth * strideScale * (0.5 - t);
+    x = baseXNow - ellipseWidth * strideNow[leg] * (0.5 - t);
 
-    z = startZ - ellipseHeight * sin(t * PI);
+    z = baseZNow - liftNow * sin(t * PI);
 
   }
   else {
     float t = (phaseNorm - swingPhase) / (2 * PI - swingPhase);
 
-    x = startX - direction * (-ellipseWidth * 0.5 + ellipseWidth * t) * strideScale;
+    x = baseXNow - ellipseWidth * strideNow[leg] * (t - 0.5);
 
-    z = startZ;
+    z = baseZNow;
   }
 
-  // Crouch: raise the whole foot path so the body sits lower while walking
-  z += crouchDepth * crouchAmount;
+  // Crouch: more negative z folds the leg on this robot (same direction as foot lift)
+  z -= crouchDepth * crouchAmount;
 
-  // lateral = strafe foot target
-  writeLeg(abd, hip, knee, x, lateral, z, hipOffset, kneeOffset, 2);
+  // Strafe foot target
+  float y = latAmpNow[leg] * sin(phase) + latPoseNow[leg];
+
+  writeLeg(abd, hip, knee, x, y, z, currHipOffset, currKneeOffset);
 }
 
 // Moves one foot to (x, y, z) using IK
-void writeLeg(Servo& abd, Servo& hip, Servo& knee, float x, float y, float z, float hipOffset, float kneeOffset, int deadband) {
+void writeLeg(Servo& abd, Servo& hip, Servo& knee, float x, float y, float z, float hipOffset, float kneeOffset) {
   // Abduction angle
   float abdAngle = atan2(y, -z) * r2d;
 
@@ -444,9 +505,9 @@ void writeLeg(Servo& abd, Servo& hip, Servo& knee, float x, float y, float z, fl
   float kneeAngle = A * r2d;
   float hipAngle  = B * r2d;
 
-  int abCmd = 90 + abdAngle;
-  int hipCmd = 180 - (hipAngle + hipOffset);
-  int kneeCmd = kneeAngle + kneeOffset;
+  float abCmd = 90 + abdAngle;
+  float hipCmd = 180 - (hipAngle + hipOffset);
+  float kneeCmd = kneeAngle + kneeOffset;
 
   int* lastAb;
   int* lastHip;
@@ -473,9 +534,9 @@ void writeLeg(Servo& abd, Servo& hip, Servo& knee, float x, float y, float z, fl
     lastKnee = &lastKneeBR;
   }
 
-  writeServoDeadband(abd, abCmd, *lastAb, deadband);
-  writeServoDeadband(hip, hipCmd, *lastHip, deadband);
-  writeServoDeadband(knee, kneeCmd, *lastKnee, deadband);
+  writeServoSmooth(abd, abCmd, *lastAb);
+  writeServoSmooth(hip, hipCmd, *lastHip);
+  writeServoSmooth(knee, kneeCmd, *lastKnee);
 }
 
 void throttleISR() {
