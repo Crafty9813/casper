@@ -30,7 +30,7 @@ Servo kneeBR;
 #define joy_turn 19
 #define joy_strafe 20
 #define joy_mode 21
-//#define joy_crouch 2
+#define joy_crouch 2
 
 // Offsets for forwards and turning
 float hipOffsetF = 50; // 60
@@ -74,23 +74,29 @@ volatile int strafePulse = 1500;
 volatile uint32_t modeStart = 0;
 volatile int modePulse = 1000;
 
-/*
 volatile uint32_t crouchStart = 0;
 volatile int crouchPulse = 1000;
 
 float filteredCrouch = 1000;
 
-float crouchAmount = 0.0f;
-float crouchTarget = 0.0f;
+float crouchAmount = 0.0f; // 0 = normal height, 1 = fully crouched
 
-const float crouchDepth = 20.0f;*/
+const float crouchDepth = 60.0f;    // How far the body drops at full stick (mm)
+const float crouchMinPulse = 1030.0f; // Just above 1000 so stick jitter doesn't cause crouching
+const float crouchMaxPulse = 2000.0f;
+const float crouchSpeed = 2.0f;     // Max change per second (2 = full crouch in 0.5 s)
+
+// Foot position that puts every servo at 90 degrees (normal standing pose)
+// Only valid with hipOffsetF = 50 and kneeOffsetF = 10
+const float standX = -21.2f;
+const float standZ = -175.0f;
+const float standHipOffset = 50.0f;
+const float standKneeOffset = 10.0f;
 
 float filteredThrottle = 1500;
 float filteredTurn = 1500;
 float filteredStrafe = 1500;
 float filteredMode = 1000;
-
-bool isIdle = true;
 
 float PHASE_FL;
 float PHASE_FR;
@@ -144,19 +150,13 @@ void setup() {
   pinMode(joy_strafe, INPUT);
   pinMode(joy_mode, INPUT);
 
-  //pinMode(joy_crouch, INPUT);
-
-  /*
-  attachInterrupt(
-    digitalPinToInterrupt(joy_crouch),
-    crouchISR,
-    CHANGE
-  );*/
+  pinMode(joy_crouch, INPUT);
 
   attachInterrupt(digitalPinToInterrupt(joy_translate), throttleISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(joy_turn), steeringISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(joy_strafe), strafeISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(joy_mode), modeISR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(joy_crouch), crouchISR, CHANGE);
   
 }
 
@@ -176,7 +176,7 @@ void loop() {
   int rawTurn = turnPulse;
   int rawStrafe = strafePulse;
   int rawMode = modePulse;
-  //int rawCrouch = crouchPulse;
+  int rawCrouch = crouchPulse;
   interrupts();
 
   // LPFs for joysticks
@@ -196,20 +196,16 @@ void loop() {
   filteredMode = 0.9 * filteredMode + 0.1 * rawMode;
   int mode = (int)filteredMode;
 
-  /*
   filteredCrouch = 0.9f * filteredCrouch + 0.1f * rawCrouch;
-  int crouch = (int)filteredCrouch;
 
-  crouchTarget = (crouch > 1700) ? 1.0f : 0.0f;
+  // Linear: stick position maps directly to crouch height
+  float crouchTarget = (filteredCrouch - crouchMinPulse) / (crouchMaxPulse - crouchMinPulse);
+  crouchTarget = constrain(crouchTarget, 0.0f, 1.0f);
 
-  // Smooth transition
-  float crouchChange = 1.5f * dt;
-
-  crouchAmount += constrain(
-    crouchTarget - crouchAmount,
-    -crouchChange,
-    crouchChange
-  );*/
+  // Limit how fast the height can change
+  float crouchChange = crouchSpeed * dt;
+  float crouchError = crouchTarget - crouchAmount;
+  crouchAmount += constrain(crouchError, -crouchChange, crouchChange);
 
   bool backward = (t > 1550);
   bool forward = (t < 1450);
@@ -227,8 +223,6 @@ void loop() {
   //bool obsMode = millis() < obsModeUntil;
 
   if (forward || backward || turnLeft || turnRight || strafeLeft || strafeRight) {
-    isIdle = false;
-
     // Speed logic for forward and backward
     if (forward || backward) {
       if (forward) {
@@ -384,10 +378,13 @@ void loop() {
 
   }
   else {
-    if (!isIdle) {
-      setAllServos(90);
-      isIdle = true;
-    }
+    // Stand still: 90 degrees on every servo, lowered by the crouch amount
+    float z = standZ + crouchDepth * crouchAmount;
+
+    writeLeg(abFL, hipFL, kneeFL, standX, 0, z, standHipOffset, standKneeOffset, 1);
+    writeLeg(abFR, hipFR, kneeFR, standX, 0, z, standHipOffset, standKneeOffset, 1);
+    writeLeg(abBL, hipBL, kneeBL, standX, 0, z, standHipOffset, standKneeOffset, 1);
+    writeLeg(abBR, hipBR, kneeBR, standX, 0, z, standHipOffset, standKneeOffset, 1);
   }
 }
 
@@ -403,13 +400,6 @@ void moveLeg(Servo& abd, Servo& hip, Servo& knee, float phase, int direction, fl
 
   float x, z;
 
-  /*
-  if (crouchAmount > 0.01f) {
-    // Keep all four feet at the same crouch height
-    x = startX;
-    z = startZ + crouchDepth * crouchAmount;
-
-  }*/
   if (phaseNorm < swingPhase) {
     float t = phaseNorm / swingPhase;
 
@@ -426,9 +416,15 @@ void moveLeg(Servo& abd, Servo& hip, Servo& knee, float phase, int direction, fl
     z = startZ;
   }
 
-  // Strafe foot target
-  float y = lateral;
+  // Crouch: raise the whole foot path so the body sits lower while walking
+  z += crouchDepth * crouchAmount;
 
+  // lateral = strafe foot target
+  writeLeg(abd, hip, knee, x, lateral, z, hipOffset, kneeOffset, 2);
+}
+
+// Moves one foot to (x, y, z) using IK
+void writeLeg(Servo& abd, Servo& hip, Servo& knee, float x, float y, float z, float hipOffset, float kneeOffset, int deadband) {
   // Abduction angle
   float abdAngle = atan2(y, -z) * r2d;
 
@@ -477,9 +473,9 @@ void moveLeg(Servo& abd, Servo& hip, Servo& knee, float phase, int direction, fl
     lastKnee = &lastKneeBR;
   }
 
-  writeServoDeadband(abd, abCmd, *lastAb, 2);
-  writeServoDeadband(hip, hipCmd, *lastHip, 2);
-  writeServoDeadband(knee, kneeCmd, *lastKnee, 2);
+  writeServoDeadband(abd, abCmd, *lastAb, deadband);
+  writeServoDeadband(hip, hipCmd, *lastHip, deadband);
+  writeServoDeadband(knee, kneeCmd, *lastKnee, deadband);
 }
 
 void throttleISR() {
@@ -514,27 +510,10 @@ void modeISR() {
   }
 }
 
-/*
 void crouchISR() {
   if (digitalRead(joy_crouch) == HIGH) {
     crouchStart = micros();
   } else {
     crouchPulse = micros() - crouchStart;
   }
-}*/
-
-void setAllServos(int angle) {
-  hipFL.write(angle);
-  kneeFL.write(angle);
-  hipFR.write(angle);
-  kneeFR.write(angle);
-  hipBL.write(angle);
-  kneeBL.write(angle);
-  hipBR.write(angle);
-  kneeBR.write(angle);
-
-  abFL.write(90);
-  abFR.write(90);
-  abBL.write(90);
-  abBR.write(90);
 }
