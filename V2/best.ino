@@ -81,7 +81,7 @@ float filteredCrouch = 1000;
 
 float crouchAmount = 0.0f; // 0 = normal height, 1 = fully crouched
 
-const float crouchDepth = 50.0f;    // How far the legs fold at full stick (mm)
+const float crouchDepth = 90.0f;    // How far the legs fold at full stick (mm)
 const float crouchMinLift = 20.0f;  // Minimum foot lift while walking crouched (mm)
 const float crouchMinPulse = 1030.0f; // Just above 1000 so stick jitter doesn't cause crouching
 const float crouchMaxPulse = 2000.0f;
